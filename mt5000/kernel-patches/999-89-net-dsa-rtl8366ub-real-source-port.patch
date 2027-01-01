@@ -21,9 +21,13 @@ it to the existing lookup, which starts at port 0. The field no longer
 holds a priority, so do not pass it on as one. A customer tag keeps its
 own priority.
 
+Port 0 still depends on this lookup. On a VLAN-filtering bridge, it only
+finds ports which are in the bridge VLAN. So a VLAN upper of port 0 gets
+no traffic there, as before.
+
 If the switch adds a VLAN tag to an untagged frame, this tag may now
 carry the number as its priority. So the second port uses 3, which
-802.11 and common 802.1p maps treat like 0.
+802.11 treats like 0. 1 and 2 would mean background traffic.
 
 Assisted-by: Claude:claude-opus-5-6
 
@@ -62,8 +66,8 @@ Only tested in a simulation so far, not on a router.
 + * the port.
 + *
 + * The switch may also copy the default priority into a VLAN tag that it adds
-+ * to an untagged frame. So the second port uses 3, which 802.11 and common
-+ * 802.1p maps treat like 0. They treat 1 and 2 as background traffic.
++ * to an untagged frame. So the second port uses 3, which 802.11 treats like 0.
++ * 1 and 2 would mark such frames as background traffic.
 + */
 +static int rtl8366ub_switch_init_src_port(struct rtl8366ub_priv *priv)
 +{
