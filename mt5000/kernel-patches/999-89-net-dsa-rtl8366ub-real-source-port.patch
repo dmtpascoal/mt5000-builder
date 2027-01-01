@@ -6,27 +6,33 @@ All ports of a bridge share one management VID. The tagger cannot tell
 them apart and reports the first forwarding member for every frame that
 is not trapped. So the bridge learns stations on the wrong port, VLAN
 uppers of the other ports receive nothing, and the software flowtable
-sends frames to a port where the station is not.
+sends frames to a port where the station is not. Traffic to such a
+station also uses the transmit queue of the wrong port.
 
-Let the switch put the number of the ingress port into the priority field
-of the S-tag. Use that number as the default priority of the port, and
-select the default priority as the source of the field. Map priorities 0
-to 3 to the same queue, so that the switch does not prefer any port.
+Let the switch report the ingress port in the priority field of the
+S-tag: 0 for port 0, and 4 - n for port n. Set this number as the default
+priority of the port, and select the default priority as the source of
+the field. Map priorities 0 to 3 to the same queue, so that the switch
+does not prefer any port.
 
 Read the number in the tagger, and use it if that port is in the bridge
-which the VID names. The field no longer holds a priority, so do not pass
-it on as one. A customer tag keeps its own priority.
+which the VID names. 0 can also mean that there is no information. Leave
+it to the existing lookup, which starts at port 0. The field no longer
+holds a priority, so do not pass it on as one. A customer tag keeps its
+own priority.
 
-If the switch adds a VLAN tag to an untagged frame from another port than
-the first one, this tag may now carry the number of that port as its
-priority.
+If the switch adds a VLAN tag to an untagged frame, this tag may now
+carry the number as its priority. So the second port uses 3, which
+802.11 and common 802.1p maps treat like 0.
+
+Assisted-by: Claude:claude-opus-5-6
 
 ---
 Only tested in a simulation so far, not on a router.
 
- drivers/net/dsa/realtek/rtl8366ub_switch.c |  45 ++++++++++++++++++++++++++++++++++++++++
- net/dsa/tag_rtl8366ub_8021q.c              |  35 ++++++++++++++++++++++++++++---
- 2 files changed, 77 insertions(+), 3 deletions(-)
+ drivers/net/dsa/realtek/rtl8366ub_switch.c |  55 ++++++++++++++++++++++++++++++++++++++++
+ net/dsa/tag_rtl8366ub_8021q.c              |  41 ++++++++++++++++++++++++++++--
+ 2 files changed, 93 insertions(+), 3 deletions(-)
 
 --- a/drivers/net/dsa/realtek/rtl8366ub_switch.c
 +++ b/drivers/net/dsa/realtek/rtl8366ub_switch.c
@@ -46,30 +52,40 @@ Only tested in a simulation so far, not on a router.
  #define RTL8366UB_VLAN_EGRESS_MODE_BASE 0x1fbe
  #define RTL8366UB_VLAN_EGRESS_MODE_STRIDE 0x80
  #define RTL8366UB_VLAN_EGRESS_MODE_MASK GENMASK(1, 0)
-@@ -499,6 +508,39 @@ static int rtl8366ub_control_traps_setup
+@@ -499,6 +508,49 @@ static int rtl8366ub_control_traps_setup
  	return 0;
  }
  
 +/* All ports of a bridge share one management VID. Let the priority field of
-+ * the S-tag carry the number of the ingress port, so that the tagger can still
-+ * tell the ports apart. The switch takes that field from the default priority
-+ * of the port. Map all priorities that serve as a port number to one queue, so
-+ * that no port is preferred.
++ * the S-tag tell the tagger which port a frame came from: 0 for port 0, and
++ * 4 - n for port n. The switch takes this field from the default priority of
++ * the port.
++ *
++ * The switch may also copy the default priority into a VLAN tag that it adds
++ * to an untagged frame. So the second port uses 3, which 802.11 and common
++ * 802.1p maps treat like 0. They treat 1 and 2 as background traffic.
 + */
 +static int rtl8366ub_switch_init_src_port(struct rtl8366ub_priv *priv)
 +{
-+	int port, i, shift, ret;
++	int port, phys, prio, i, shift, ret;
 +
 +	for (port = 0; port < RTL8366UB_NUM_PORTS; port++) {
-+		shift = RTL8366UB_PORT_PRI_BITS * rtl8366ub_port_to_phys(port);
++		phys = rtl8366ub_port_to_phys(port);
++		if (phys < 0)
++			return phys;
++
++		prio = (RTL8366UB_NUM_PORTS - port) % RTL8366UB_NUM_PORTS;
++		shift = RTL8366UB_PORT_PRI_BITS * phys;
 +		ret = rtl8366ub_switch_update_bits(priv, RTL8366UB_PORT_PRI_REG,
 +						   RTL8366UB_PORT_PRI_MASK << shift,
-+						   port << shift);
++						   prio << shift);
 +		if (ret)
 +			return ret;
 +	}
 +
-+	/* The switch has one map for each possible number of queues */
++	/* Use one queue for priorities 0 to 3, so that no port is preferred.
++	 * The switch has one map for each possible number of queues.
++	 */
 +	for (i = 0; i < RTL8366UB_NUM_QUEUES; i++) {
 +		ret = rtl8366ub_reg_write(priv, RTL8366UB_QUEUE_MAP_BASE +
 +					  RTL8366UB_QUEUE_MAP_STRIDE * i +
@@ -86,7 +102,7 @@ Only tested in a simulation so far, not on a router.
  int rtl8366ub_switch_init(struct rtl8366ub_priv *priv)
  {
  	struct rtl8366ub_vlan vlan = {
-@@ -559,6 +601,9 @@ int rtl8366ub_switch_init(struct rtl8366
+@@ -559,6 +611,9 @@ int rtl8366ub_switch_init(struct rtl8366
  					  RTL8366UB_SVLAN_UNTAGGED, 0);
  	if (ret)
  		return ret;
@@ -98,20 +114,26 @@ Only tested in a simulation so far, not on a router.
  	 */
 --- a/net/dsa/tag_rtl8366ub_8021q.c
 +++ b/net/dsa/tag_rtl8366ub_8021q.c
-@@ -222,11 +222,29 @@ static struct sk_buff *rtl8366ub_8021q_x
+@@ -222,11 +222,35 @@ static struct sk_buff *rtl8366ub_8021q_x
  	return dsa_8021q_xmit(skb, netdev, ETH_P_8021Q, (pcp << VLAN_PRIO_SHIFT) | tx_vid);
  }
  
-+/* All ports of a bridge share one management VID, but the switch copies the
-+ * number of the ingress port into the priority of the outer tag. Only trust
-+ * it if that port is in the bridge which the VID names.
++/* All ports of a bridge share one management VID, but the switch reports the
++ * ingress port in the priority of the outer tag: 4 - n stands for port n. Only
++ * trust it if that port is in the bridge which the VID names.
++ *
++ * 0 stands for port 0, or for no information. Leave it to the lookup by VID,
++ * which starts at port 0.
 + */
 +static struct net_device *rtl8366ub_8021q_bridge_port(struct net_device *conduit, u16 tci, int vbid)
 +{
++	int prio = FIELD_GET(VLAN_PRIO_MASK, tci);
 +	struct net_device *dev;
 +
-+	dev = dsa_conduit_find_user(conduit, conduit->dsa_ptr->ds->index,
-+				    FIELD_GET(VLAN_PRIO_MASK, tci));
++	if (!prio || prio > 3)
++		return NULL;
++
++	dev = dsa_conduit_find_user(conduit, conduit->dsa_ptr->ds->index, 4 - prio);
 +	if (!dev || dsa_port_bridge_num_get(dsa_user_to_port(dev)) != vbid)
 +		return NULL;
 +
@@ -128,7 +150,7 @@ Only tested in a simulation so far, not on a router.
  
  	if (eth_hdr(skb)->h_proto == htons(ETH_P_REALTEK)) {
  		src_port = rtl8366ub_8021q_control_rcv(skb);
-@@ -239,10 +257,14 @@ static struct sk_buff *rtl8366ub_8021q_r
+@@ -239,10 +263,14 @@ static struct sk_buff *rtl8366ub_8021q_r
  
  	if (skb_vlan_tag_present(skb)) {
  		proto = skb->vlan_proto;
@@ -145,12 +167,12 @@ Only tested in a simulation so far, not on a router.
  	}
  
  	/* A trapped BPDU may be untagged even on a VLAN-filtering bridge.
-@@ -266,7 +288,14 @@ static struct sk_buff *rtl8366ub_8021q_r
+@@ -266,7 +294,14 @@ static struct sk_buff *rtl8366ub_8021q_r
  			vid = ntohs(vlan_eth_hdr(skb)->h_vlan_TCI) & VLAN_VID_MASK;
  		}
  	}
 -	skb->dev = dsa_tag_8021q_find_user(netdev, src_port, switch_id, vid, vbid);
-+	/* The priority of a management tag is a port number. */
++	/* The priority of a management tag stands for a port. */
 +	if (vbid >= 0)
 +		skb->priority = 0;
 +	if (vbid > 0 && !trapped)
