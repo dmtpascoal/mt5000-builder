@@ -1,16 +1,18 @@
 # OpenWrt builds for the GL.iNet GL-MT5000 (Brume 3)
 
 GitHub Actions workflow that builds OpenWrt for the GL-MT5000 from
-OpenWrt main plus GL.iNet's device support PR
-[#24237](https://github.com/openwrt/openwrt/pull/24237) (RTL8366UB DSA
-switch). Nothing in the image is tied to a particular network.
+OpenWrt main plus GL.iNet's open PRs
+[#27052](https://github.com/openwrt/openwrt/pull/27052) (RTL8366UB DSA
+switch) and [#24237](https://github.com/openwrt/openwrt/pull/24237) (device
+support). Nothing in the image is tied to a particular network.
 
 ## What a build uses
 
 Every run starts from the newest code:
 
 - **Source** (`source=latest`, default): current `openwrt/openwrt` main with
-  the commits of PR #24237 rebased on top. `source=branch` builds
+  PR #27052 and the device commit of PR #24237 on top. The older driver
+  copies and the PPE offload commit in #24237 are left out. `source=branch` builds
   `dmtpascoal/openwrt` branch `pr24237-fixes` instead.
 - **Kernel** (`kernel=latest`, default): the newest stable release of the
   target's kernel series from kernel.org. If OpenWrt's patches don't apply

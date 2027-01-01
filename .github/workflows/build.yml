@@ -2,8 +2,10 @@ name: Build GL-MT5000
 
 # Builds an OpenWrt image for the GL.iNet GL-MT5000 (Brume 3).
 #
-# source=latest (default): current openwrt/openwrt main with the commits of
-#   PR #24237 rebased on top.
+# source=latest (default): current openwrt/openwrt main with PR #27052 (RTL8366UB
+#   switch driver) and the GL-MT5000 device commit of PR #24237 on top. The
+#   older copies of the driver commits in #24237 are left out, and so is its
+#   PPE offload commit, which was written for the older driver.
 # source=branch: dmtpascoal/openwrt branch pr24237-fixes as pushed.
 #
 # kernel=latest (default) moves the kernel to the newest stable release of
@@ -31,7 +33,7 @@ on:
         required: false
         default: ""
       source:
-        description: "latest: current main + PR #24237; branch: dmtpascoal/openwrt pr24237-fixes"
+        description: "latest: current main + PRs #27052 and #24237; branch: dmtpascoal/openwrt pr24237-fixes"
         type: choice
         options: [latest, branch]
         default: latest
@@ -78,14 +80,27 @@ jobs:
           cd openwrt
           git config user.name "mt5000 ci"
           git config user.email "ci@localhost"
-          git fetch --no-tags origin +refs/pull/24237/head:refs/remotes/origin/pr24237
-          base=$(git merge-base origin/main origin/pr24237)
-          git checkout -B mt5000-build origin/pr24237
+          git fetch --no-tags origin \
+            +refs/pull/27052/head:refs/remotes/origin/pr27052 \
+            +refs/pull/24237/head:refs/remotes/origin/pr24237
           # Commits that are already in main are dropped by the rebase.
+          base=$(git merge-base origin/main origin/pr27052)
+          git checkout -B mt5000-build origin/pr27052
           if ! git rebase --onto origin/main "$base"; then
             git rebase --abort
-            echo "::error::PR #24237 no longer rebases onto main; run with source=branch"
+            echo "::error::PR #27052 no longer rebases onto main"
             exit 1
+          fi
+          # From #24237 take only the commits that touch the device's DTS.
+          dts=target/linux/mediatek/dts/mt7987a-glinet-gl-mt5000.dts
+          if [ ! -f "$dts" ]; then
+            commits=$(git rev-list --reverse origin/main..origin/pr24237 -- "$dts")
+            test -n "$commits"
+            if ! git cherry-pick $commits; then
+              git cherry-pick --abort
+              echo "::error::the device commit of PR #24237 no longer applies"
+              exit 1
+            fi
           fi
           git log --oneline origin/main..HEAD
 
@@ -297,7 +312,8 @@ jobs:
             echo "- tree: \`$(git log -1 --format='%h %s (%cs)')\`"
             if git rev-parse -q --verify origin/pr24237 >/dev/null; then
               echo "- openwrt main: \`$(git log -1 --format='%h %s (%cs)' origin/main)\`"
-              echo "- PR #24237 head: \`$(git log -1 --format='%h %s (%cs)' origin/pr24237)\`"
+              echo "- PR #27052 head: \`$(git log -1 --format='%h %s (%cs)' origin/pr27052)\`"
+              echo "- PR #24237 head: \`$(git log -1 --format='%h %s (%cs)' origin/pr24237)\` (device commit only)"
             fi
             echo "## Kernel"
             echo "- built: $kver"
