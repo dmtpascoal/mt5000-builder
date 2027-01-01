@@ -5,7 +5,10 @@ name: Build GL-MT5000
 # source=latest (default): current openwrt/openwrt main with PR #27052 (RTL8366UB
 #   switch driver) and the GL-MT5000 device commit of PR #24237 on top. The
 #   older copies of the driver commits in #24237 are left out, and so is its
-#   PPE offload commit, which was written for the older driver.
+#   PPE offload commit, which was written for the older driver. This branch
+#   adds the kernel patches in mt5000/kernel-patches/ for a test build: a fix
+#   that lets the switch driver report the real source port of each frame, and
+#   a new PPE offload patch that needs it.
 # source=branch: dmtpascoal/openwrt branch pr24237-fixes as pushed.
 #
 # kernel=latest (default) moves the kernel to the newest stable release of
@@ -102,6 +105,19 @@ jobs:
               exit 1
             fi
           fi
+          # Kernel patches under test, one commit each, so that the log below and
+          # the "tree" line in versions.md name them.
+          dst=target/linux/generic/pending-$(sed -n 's/^KERNEL_PATCHVER:=//p' target/linux/mediatek/Makefile)
+          for p in "$CFG"/kernel-patches/*.patch; do
+            n=$(basename "$p")
+            if [ -e "$dst/$n" ]; then
+              echo "::error::$n is already in the tree; remove it from kernel-patches"
+              exit 1
+            fi
+            cp "$p" "$dst/"
+            git add "$dst/$n"
+            git commit -qm "generic: test patch $n"
+          done
           git log --oneline origin/main..HEAD
 
       - name: Free disk space
@@ -357,6 +373,20 @@ jobs:
           case " $PROFILES " in *" amneziawg-server "*)
             ls build_dir/target-*/root-mediatek/etc/uci-defaults/90-amneziawg-server ;;
           esac
+          # Both test patches must be in the compiled kernel, not only in the tree.
+          if [ "$SOURCE" = latest ]; then
+            k=$(find build_dir/target-*/linux-mediatek_filogic -maxdepth 1 -type d -name 'linux-6.*' | head -1)
+            test -n "$k"
+            strings "$k/drivers/net/ethernet/mediatek/mtk_ppe_offload.o" | grep -qx br_vlan_get_pvid_rcu || {
+              echo "::error::the kernel was built without the RTL8366UB offload patch"; exit 1; }
+            test -s "$k/net/dsa/tag_rtl8366ub_8021q.o"
+            test -s "$k/drivers/net/dsa/realtek/rtl8366ub_switch.o"
+            grep -q rtl8366ub_8021q_bridge_port "$k/net/dsa/tag_rtl8366ub_8021q.c" &&
+            grep -q rtl8366ub_switch_init_src_port "$k/drivers/net/dsa/realtek/rtl8366ub_switch.c" || {
+              echo "::error::the kernel was built without the RTL8366UB source port patch"; exit 1; }
+            echo "- RTL8366UB test patches (real source port, PPE offload): compiled into the kernel" |
+              tee -a versions.md >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Upload images
         uses: actions/upload-artifact@v5

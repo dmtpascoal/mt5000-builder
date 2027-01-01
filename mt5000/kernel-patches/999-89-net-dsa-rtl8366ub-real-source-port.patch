@@ -1,0 +1,163 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Subject: [PATCH] net: dsa: rtl8366ub: report the real source port of bridged
+ frames
+
+All ports of a bridge share one management VID. The tagger cannot tell
+them apart and reports the first forwarding member for every frame that
+is not trapped. So the bridge learns stations on the wrong port, VLAN
+uppers of the other ports receive nothing, and the software flowtable
+sends frames to a port where the station is not.
+
+Let the switch put the number of the ingress port into the priority field
+of the S-tag. Use that number as the default priority of the port, and
+select the default priority as the source of the field. Map priorities 0
+to 3 to the same queue, so that the switch does not prefer any port.
+
+Read the number in the tagger, and use it if that port is in the bridge
+which the VID names. The field no longer holds a priority, so do not pass
+it on as one. A customer tag keeps its own priority.
+
+If the switch adds a VLAN tag to an untagged frame from another port than
+the first one, this tag may now carry the number of that port as its
+priority.
+
+---
+Only tested in a simulation so far, not on a router.
+
+ drivers/net/dsa/realtek/rtl8366ub_switch.c |  45 ++++++++++++++++++++++++++++++++++++++++
+ net/dsa/tag_rtl8366ub_8021q.c              |  35 ++++++++++++++++++++++++++++---
+ 2 files changed, 77 insertions(+), 3 deletions(-)
+
+--- a/drivers/net/dsa/realtek/rtl8366ub_switch.c
++++ b/drivers/net/dsa/realtek/rtl8366ub_switch.c
+@@ -28,6 +28,15 @@
+ #define RTL8366UB_SVLAN_CTRL_REG 0x37f0
+ #define RTL8366UB_SVLAN_UNASSIGNED BIT(6)
+ #define RTL8366UB_SVLAN_UNTAGGED GENMASK(3, 2)
++#define RTL8366UB_SVLAN_PRI_REF GENMASK(1, 0)
++#define RTL8366UB_SVLAN_PRI_REF_PORT 3
++#define RTL8366UB_PORT_PRI_REG 0x32fe
++#define RTL8366UB_PORT_PRI_BITS 3
++#define RTL8366UB_PORT_PRI_MASK GENMASK(2, 0)
++#define RTL8366UB_NUM_QUEUES 8
++#define RTL8366UB_QUEUE_MAP_BASE 0x333a
++#define RTL8366UB_QUEUE_MAP_STRIDE 4
++#define RTL8366UB_QUEUE_MAP_PRI_0_3 2
+ #define RTL8366UB_VLAN_EGRESS_MODE_BASE 0x1fbe
+ #define RTL8366UB_VLAN_EGRESS_MODE_STRIDE 0x80
+ #define RTL8366UB_VLAN_EGRESS_MODE_MASK GENMASK(1, 0)
+@@ -499,6 +508,39 @@ static int rtl8366ub_control_traps_setup
+ 	return 0;
+ }
+ 
++/* All ports of a bridge share one management VID. Let the priority field of
++ * the S-tag carry the number of the ingress port, so that the tagger can still
++ * tell the ports apart. The switch takes that field from the default priority
++ * of the port. Map all priorities that serve as a port number to one queue, so
++ * that no port is preferred.
++ */
++static int rtl8366ub_switch_init_src_port(struct rtl8366ub_priv *priv)
++{
++	int port, i, shift, ret;
++
++	for (port = 0; port < RTL8366UB_NUM_PORTS; port++) {
++		shift = RTL8366UB_PORT_PRI_BITS * rtl8366ub_port_to_phys(port);
++		ret = rtl8366ub_switch_update_bits(priv, RTL8366UB_PORT_PRI_REG,
++						   RTL8366UB_PORT_PRI_MASK << shift,
++						   port << shift);
++		if (ret)
++			return ret;
++	}
++
++	/* The switch has one map for each possible number of queues */
++	for (i = 0; i < RTL8366UB_NUM_QUEUES; i++) {
++		ret = rtl8366ub_reg_write(priv, RTL8366UB_QUEUE_MAP_BASE +
++					  RTL8366UB_QUEUE_MAP_STRIDE * i +
++					  RTL8366UB_QUEUE_MAP_PRI_0_3, 0);
++		if (ret)
++			return ret;
++	}
++
++	return rtl8366ub_switch_update_bits(priv, RTL8366UB_SVLAN_CTRL_REG,
++					    RTL8366UB_SVLAN_PRI_REF,
++					    RTL8366UB_SVLAN_PRI_REF_PORT);
++}
++
+ int rtl8366ub_switch_init(struct rtl8366ub_priv *priv)
+ {
+ 	struct rtl8366ub_vlan vlan = {
+@@ -559,6 +601,9 @@ int rtl8366ub_switch_init(struct rtl8366
+ 					  RTL8366UB_SVLAN_UNTAGGED, 0);
+ 	if (ret)
+ 		return ret;
++	ret = rtl8366ub_switch_init_src_port(priv);
++	if (ret)
++		return ret;
+ 	/* The service VLAN selects the CPU destination; only user ports
+ 	 * apply customer VLAN ingress membership checks.
+ 	 */
+--- a/net/dsa/tag_rtl8366ub_8021q.c
++++ b/net/dsa/tag_rtl8366ub_8021q.c
+@@ -222,11 +222,29 @@ static struct sk_buff *rtl8366ub_8021q_x
+ 	return dsa_8021q_xmit(skb, netdev, ETH_P_8021Q, (pcp << VLAN_PRIO_SHIFT) | tx_vid);
+ }
+ 
++/* All ports of a bridge share one management VID, but the switch copies the
++ * number of the ingress port into the priority of the outer tag. Only trust
++ * it if that port is in the bridge which the VID names.
++ */
++static struct net_device *rtl8366ub_8021q_bridge_port(struct net_device *conduit, u16 tci, int vbid)
++{
++	struct net_device *dev;
++
++	dev = dsa_conduit_find_user(conduit, conduit->dsa_ptr->ds->index,
++				    FIELD_GET(VLAN_PRIO_MASK, tci));
++	if (!dev || dsa_port_bridge_num_get(dsa_user_to_port(dev)) != vbid)
++		return NULL;
++
++	return dev;
++}
++
+ static struct sk_buff *rtl8366ub_8021q_rcv(struct sk_buff *skb, struct net_device *netdev)
+ {
++	struct net_device *dev = NULL;
+ 	int src_port = -1, switch_id = -1, vbid = -1, vid = -1;
+ 	bool trapped = false;
+ 	__be16 proto;
++	u16 tci = 0;
+ 
+ 	if (eth_hdr(skb)->h_proto == htons(ETH_P_REALTEK)) {
+ 		src_port = rtl8366ub_8021q_control_rcv(skb);
+@@ -239,10 +257,14 @@ static struct sk_buff *rtl8366ub_8021q_r
+ 
+ 	if (skb_vlan_tag_present(skb)) {
+ 		proto = skb->vlan_proto;
++		tci = skb_vlan_tag_get(skb);
+ 	} else {
+ 		proto = eth_hdr(skb)->h_proto;
+-		if (proto == htons(ETH_P_8021Q) && !pskb_may_pull(skb, VLAN_HLEN))
+-			return NULL;
++		if (proto == htons(ETH_P_8021Q)) {
++			if (!pskb_may_pull(skb, VLAN_HLEN))
++				return NULL;
++			tci = ntohs(vlan_eth_hdr(skb)->h_vlan_TCI);
++		}
+ 	}
+ 
+ 	/* A trapped BPDU may be untagged even on a VLAN-filtering bridge.
+@@ -266,7 +288,14 @@ static struct sk_buff *rtl8366ub_8021q_r
+ 			vid = ntohs(vlan_eth_hdr(skb)->h_vlan_TCI) & VLAN_VID_MASK;
+ 		}
+ 	}
+-	skb->dev = dsa_tag_8021q_find_user(netdev, src_port, switch_id, vid, vbid);
++	/* The priority of a management tag is a port number. */
++	if (vbid >= 0)
++		skb->priority = 0;
++	if (vbid > 0 && !trapped)
++		dev = rtl8366ub_8021q_bridge_port(netdev, tci, vbid);
++	if (!dev)
++		dev = dsa_tag_8021q_find_user(netdev, src_port, switch_id, vid, vbid);
++	skb->dev = dev;
+ 	if (!skb->dev) {
+ 		dev_warn_ratelimited(&netdev->dev,
+ 				     "could not decode source port: src=%d switch=%d vbid=%d vid=%d\n",

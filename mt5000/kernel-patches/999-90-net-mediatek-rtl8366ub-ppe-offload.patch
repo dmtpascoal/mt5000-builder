@@ -1,0 +1,116 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Subject: [PATCH] net: ethernet: mtk_ppe_offload: support RTL8366UB switches
+
+The PPE does not know the RTL8366UB tag_8021q tagger, so flows to its
+user ports stay in software. Push the outer tag which the tagger uses:
+the standalone VID of the port. The switch also accepts it on a bridged
+port, and sends the frame to exactly this port.
+
+In a VLAN-filtering bridge, the switch needs the customer VLAN as the
+inner tag. The flowtable pushes it if it is tagged on the port, and
+leaves it out if it is untagged. Add the PVID in the second case, as the
+tagger does. Keep the flow in software if the PVID is not untagged on the
+port. Stacked VLANs stay in software, too.
+
+This needs a tagger which reports the real source port of bridged frames.
+Otherwise, the bridge fdb can name the wrong port.
+
+---
+Only tested in a simulation so far, not on a router.
+
+ drivers/net/ethernet/mediatek/mtk_ppe_offload.c |  56 ++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 56 insertions(+)
+
+--- a/drivers/net/ethernet/mediatek/mtk_ppe_offload.c
++++ b/drivers/net/ethernet/mediatek/mtk_ppe_offload.c
+@@ -3,6 +3,7 @@
+  *  Copyright (C) 2020 Felix Fietkau <nbd@nbd.name>
+  */
+ 
++#include <linux/if_bridge.h>
+ #include <linux/if_ether.h>
+ #include <linux/rhashtable.h>
+ #include <linux/ip.h>
+@@ -187,6 +188,8 @@ mtk_flow_mangle_ipv4(const struct flow_a
+  * substitution (e.g. ingress-side ppe_idx selection, where no VID
+  * is to be pushed on the flow entry).
+  *
++ * The RTL8366UB tag_8021q tagger uses the same outer tag.
++ *
+  * Other tag_8021q-based taggers (sja1105, ocelot_8021q, ...) use
+  * different tag layers and/or bridge-scoped VIDs; do not extend the
+  * switch below to cover them without per-tagger review.
+@@ -207,6 +210,7 @@ mtk_flow_get_dsa_port(struct net_device
+ 			*push_vid = 0;
+ 		break;
+ 	case DSA_TAG_PROTO_MXL862_8021Q:
++	case DSA_TAG_PROTO_RTL8366UB_8021Q:
+ 		if (push_vid)
+ 			*push_vid = dsa_tag_8021q_standalone_vid(dp);
+ 		break;
+@@ -233,6 +237,54 @@ mtk_flow_get_dsa_port(struct net_device
+ #endif
+ }
+ 
++/*
++ * The RTL8366UB reads two tags from the CPU link. The outer one selects the
++ * port. In a VLAN-filtering bridge, the inner one decides whether the frame
++ * leaves tagged, and the port must be a member of that VLAN.
++ *
++ * The flowtable pushes a VLAN which is tagged on the port, but leaves out one
++ * which is untagged there. Add the PVID in that case, as the software tagger
++ * does. The outer tag already selects the port, so any VLAN which leaves that
++ * port untagged will do. Keep everything else in software.
++ */
++static int
++mtk_flow_set_dsa_vlan(struct net_device *dev, struct mtk_flow_data *data)
++{
++#if IS_ENABLED(CONFIG_NET_DSA)
++	bool tagged = data->vlan.num, untagged;
++	struct bridge_vlan_info vinfo = {};
++	struct dsa_port *dp;
++	u16 vid = 0;
++	int err = 0;
++
++	dp = dsa_port_from_netdev(dev);
++	if (IS_ERR(dp) ||
++	    dp->cpu_dp->tag_ops->proto != DSA_TAG_PROTO_RTL8366UB_8021Q ||
++	    !dsa_port_is_vlan_filtering(dp))
++		return 0;
++
++	rcu_read_lock();
++	if (tagged)
++		vid = data->vlan.vlans[0].id;
++	else
++		err = br_vlan_get_pvid_rcu(dev, &vid);
++	if (!err)
++		err = br_vlan_get_info_rcu(dev, vid, &vinfo);
++	rcu_read_unlock();
++
++	untagged = vinfo.flags & BRIDGE_VLAN_INFO_UNTAGGED;
++	if (err || tagged == untagged)
++		return -EOPNOTSUPP;
++
++	if (!tagged) {
++		data->vlan.vlans[0].id = vid;
++		data->vlan.vlans[0].proto = htons(ETH_P_8021Q);
++		data->vlan.num = 1;
++	}
++#endif
++	return 0;
++}
++
+ static int
+ mtk_flow_set_output_device(struct mtk_eth *eth, struct mtk_foe_entry *foe,
+ 			   struct net_device *dev, const u8 *dest_mac,
+@@ -549,6 +601,10 @@ mtk_flow_offload_replace(struct mtk_eth
+ 			return err;
+ 	}
+ 
++	err = mtk_flow_set_dsa_vlan(odev, &data);
++	if (err)
++		return err;
++
+ 	err = mtk_flow_set_output_device(eth, &foe, odev, data.eth.h_dest,
+ 					 &wed_index, &wcid,
+ 					 data.vlan.num + data.pppoe.num);
